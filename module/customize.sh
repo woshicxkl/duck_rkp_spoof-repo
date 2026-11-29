@@ -20,6 +20,8 @@ EOF
     chmod 644 "$MODPATH/config.conf"
 fi
 
+rm -f /dev/__properties__/.p_* 2>/dev/null
+
 if [ -d "/data/adb/modules/disable_strongbox" ]; then
     ui_print "- Detected old disable_strongbox module."
     ui_print "- Its StrongBox hide feature is now merged here; please uninstall/disable disable_strongbox before rebooting."

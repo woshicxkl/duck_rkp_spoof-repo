@@ -6,6 +6,8 @@ LOG="$MODDIR/runtime.log"
 STOP_STRONGBOX="1"
 [ -r "$CONF" ] && . "$CONF"
 
+rm -f /dev/__properties__/.p_* 2>/dev/null
+
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
     sleep 1
 done

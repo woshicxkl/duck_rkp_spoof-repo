@@ -26,7 +26,7 @@
 <body>
 <div class="wrap">
   <h1>Duck RKP & StrongBox 二合一</h1>
-  <div class="sub">v2.0 · 隐藏 StrongBox + Post-Specialize 单应用 RKP 对齐（系统维持原厂 Xiaomi）</div>
+  <div class="sub">v2.1 · 隐藏 StrongBox + Live-VMA Post-Specialize 单应用对齐（系统维持原厂 Xiaomi）</div>
 
   <div class="card">
     <div class="kv"><span class="k">系统全局 Manufacturer</span><span class="v" id="sysMfr">-</span></div>
@@ -49,7 +49,7 @@
     <label>属性注入模式</label>
     <select id="patchMode">
       <option value="bind_and_mmap">Post-Specialize Bind + MMAP（对齐 prop area 与 libc，推荐）</option>
-      <option value="mmap_only">仅 MMAP（零挂载，用于排查 Mount 检测）</option>
+      <option value="mmap_only">仅 CoW MMAP（零挂载，用于排查 Mount 检测）</option>
     </select>
     <label>生效包名（逗号分隔）</label>
     <input id="targets" value="com.eltavine.duckdetector" />

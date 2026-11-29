@@ -1,6 +1,6 @@
 id=duck_rkp_spoof
 name=Duck RKP & StrongBox All-in-One (Zygisk)
-version=2.0
-versionCode=2
+version=2.1
+versionCode=3
 author=local
-description=Hide StrongBox feature/HAL and align RKP manufacturer per-app (post-specialize bind+mmap, system stays stock Xiaomi)
+description=Hide StrongBox feature/HAL and align RKP manufacturer per-app (safe live-VMA post-specialize bind+mmap, system stays stock Xiaomi)

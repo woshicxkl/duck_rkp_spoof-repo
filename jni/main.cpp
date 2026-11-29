@@ -18,7 +18,6 @@
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
-#include <map>
 #include <sched.h>
 #include <sstream>
 #include <string>
@@ -34,6 +33,7 @@ namespace {
 static constexpr const char* kLogTag = "DuckRkpSpoof";
 static constexpr const char* kConfPath = "/data/adb/modules/duck_rkp_spoof/config.conf";
 static constexpr const char* kRuntimeLog = "/data/adb/modules/duck_rkp_spoof/runtime.log";
+static constexpr const char* kTargetProp = "ro.product.manufacturer";
 
 static constexpr uint8_t kCmdQuery = 1;
 static constexpr uint8_t kCmdSchedulePostBind = 2;
@@ -231,24 +231,6 @@ bool copy_selinux_xattr(const std::string& src, const std::string& dst) {
     return ::setxattr(dst.c_str(), "security.selinux", ctx, static_cast<size_t>(len), 0) == 0;
 }
 
-struct PatchEntry {
-    uint32_t offset = 0;
-    std::string prop_name;
-};
-
-struct VmaTarget {
-    uintptr_t start = 0;
-    size_t size = 0;
-    std::string path;
-    std::vector<PatchEntry> entries;
-};
-
-struct BindPair {
-    std::string orig_path;
-    std::string dst_path;
-    int patched_count = 0;
-};
-
 struct ProcStatus {
     bool exists = false;
     uint32_t real_uid = 0;
@@ -300,10 +282,24 @@ bool find_vma_for_ptr(uintptr_t addr, uintptr_t& out_start, size_t& out_size, st
     return false;
 }
 
+std::string read_live_prop_value(const prop_info* pi) {
+    std::string out;
+    if (!pi) return out;
+    __system_property_read_callback(
+        pi,
+        [](void* cookie, const char*, const char* value, uint32_t) {
+            if (cookie && value) {
+                *static_cast<std::string*>(cookie) = value;
+            }
+        },
+        &out);
+    return out;
+}
+
 bool prepare_patched_prop_file(const std::string& orig_path,
+                               uint32_t offset,
                                const std::string& target_mfr,
-                               const std::vector<PatchEntry>& entries,
-                               BindPair& out_pair) {
+                               std::string& out_dst_path) {
     if (orig_path.compare(0, 20, "/dev/__properties__/") != 0) {
         append_runtime_log("REJECT patch: unexpected path " + orig_path);
         return false;
@@ -324,14 +320,8 @@ bool prepare_patched_prop_file(const std::string& orig_path,
     ::close(rfd);
     if (!rok) return false;
 
-    int patched_count = 0;
-    for (const auto& e : entries) {
-        if (proppatch::patch_prop_in_buffer(buf.data(), buf.size(), e.offset, e.prop_name, target_mfr)) {
-            patched_count++;
-        }
-    }
-    if (patched_count == 0) {
-        append_runtime_log("ERR patch_prop_in_buffer matched 0 entries in " + orig_path);
+    if (!proppatch::patch_prop_in_buffer(buf.data(), buf.size(), offset, kTargetProp, target_mfr)) {
+        append_runtime_log("ERR patch_prop_in_buffer failed for " + orig_path + " off=" + std::to_string(offset));
         return false;
     }
 
@@ -364,21 +354,17 @@ bool prepare_patched_prop_file(const std::string& orig_path,
     }
     copy_selinux_xattr(orig_path, dst_path);
 
-    out_pair.orig_path = orig_path;
-    out_pair.dst_path = dst_path;
-    out_pair.patched_count = patched_count;
+    out_dst_path = dst_path;
     return true;
 }
 
-// Runs in a double-forked root worker AFTER preAppSpecialize returns.
-// Waits until SpecializeCommon + MountEmulatedStorage + setresuid + KSU/ZygiskSU umount
-// have ALL finished, then bind-mounts the patched property areas into the app's final mount namespace.
 void run_post_specialize_bind_worker(uint32_t child_pid,
                                      uint32_t target_uid,
                                      const std::string& zygote_ns,
                                      const std::string& self_ns,
                                      const std::string& target_mfr,
-                                     const std::vector<BindPair>& pairs) {
+                                     const std::string& orig_path,
+                                     const std::string& dst_path) {
     std::string child_ns_path = "/proc/" + std::to_string(child_pid) + "/ns/mnt";
     bool ready = false;
     int uid_matched_ms = -1;
@@ -395,7 +381,6 @@ void run_post_specialize_bind_worker(uint32_t child_pid,
         bool ns_ok = (!cur_ns.empty() && cur_ns != zygote_ns && cur_ns != self_ns);
         if (uid_ok && ns_ok) {
             if (uid_matched_ms < 0) uid_matched_ms = elapsed;
-            // Seccomp=2 is installed near the very end of SpecializeCommon
             if (ps.seccomp == 2 || (elapsed - uid_matched_ms) >= 20) {
                 final_ns = cur_ns;
                 ready = true;
@@ -411,7 +396,6 @@ void run_post_specialize_bind_worker(uint32_t child_pid,
         return;
     }
 
-    // Perform setns + bind-mount in a short-lived child so this worker stays in companion's mnt ns for logging
     pid_t mounter = ::fork();
     if (mounter < 0) {
         append_runtime_log("ERR fork mounter failed pid=" + std::to_string(child_pid));
@@ -426,15 +410,11 @@ void run_post_specialize_bind_worker(uint32_t child_pid,
         }
         ::close(nsfd);
 
-        int ok_cnt = 0;
-        for (const auto& bp : pairs) {
-            if (::mount(bp.dst_path.c_str(), bp.orig_path.c_str(), nullptr, MS_BIND, nullptr) != 0) {
-                continue;
-            }
-            ::mount(nullptr, bp.orig_path.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
-            ok_cnt++;
+        if (::mount(dst_path.c_str(), orig_path.c_str(), nullptr, MS_BIND, nullptr) != 0) {
+            ::_exit(12);
         }
-        ::_exit(ok_cnt == static_cast<int>(pairs.size()) ? 0 : 12);
+        ::mount(nullptr, orig_path.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+        ::_exit(0);
     }
 
     int wstatus = 0;
@@ -445,7 +425,7 @@ void run_post_specialize_bind_worker(uint32_t child_pid,
     if (code == 0) {
         append_runtime_log("OK post-bind pid=" + std::to_string(child_pid) +
                            " mfr=" + target_mfr +
-                           " areas=" + std::to_string(pairs.size()) +
+                           " path=" + orig_path +
                            " ns=" + final_ns);
     } else {
         append_runtime_log("ERR post-bind mounter pid=" + std::to_string(child_pid) +
@@ -483,39 +463,16 @@ void companion_handler(int fd) {
 
     if (!recv_u8(fd, cmd) || cmd != kCmdSchedulePostBind) return;
 
-    uint32_t child_pid = 0, target_uid = 0, area_count = 0;
-    std::string req_mfr;
+    uint32_t child_pid = 0, target_uid = 0, prop_offset = 0;
+    std::string req_mfr, orig_path;
     if (!recv_u32(fd, child_pid) || !recv_u32(fd, target_uid) ||
-        !recv_str(fd, req_mfr) || !recv_u32(fd, area_count) || area_count == 0 || area_count > 16) {
+        !recv_str(fd, req_mfr) || !recv_str(fd, orig_path) || !recv_u32(fd, prop_offset)) {
         send_u8(fd, 0);
         return;
     }
 
-    std::vector<BindPair> prepared_pairs;
-    for (uint32_t a = 0; a < area_count; ++a) {
-        std::string orig_path;
-        uint32_t entry_count = 0;
-        if (!recv_str(fd, orig_path) || !recv_u32(fd, entry_count) || entry_count == 0 || entry_count > 16) {
-            send_u8(fd, 0);
-            return;
-        }
-        std::vector<PatchEntry> entries;
-        entries.reserve(entry_count);
-        for (uint32_t i = 0; i < entry_count; ++i) {
-            PatchEntry e;
-            if (!recv_u32(fd, e.offset) || !recv_str(fd, e.prop_name)) {
-                send_u8(fd, 0);
-                return;
-            }
-            entries.push_back(std::move(e));
-        }
-        BindPair bp;
-        if (prepare_patched_prop_file(orig_path, req_mfr, entries, bp)) {
-            prepared_pairs.push_back(std::move(bp));
-        }
-    }
-
-    if (prepared_pairs.empty()) {
+    std::string dst_path;
+    if (!prepare_patched_prop_file(orig_path, prop_offset, req_mfr, dst_path)) {
         send_u8(fd, 0);
         return;
     }
@@ -523,13 +480,13 @@ void companion_handler(int fd) {
     std::string self_ns = read_ns_link("/proc/self/ns/mnt");
     std::string zygote_ns = read_ns_link("/proc/" + std::to_string(child_pid) + "/ns/mnt");
 
-    // Double-fork background worker so companion returns immediately before SpecializeCommon starts
     pid_t p1 = ::fork();
     if (p1 == 0) {
         pid_t p2 = ::fork();
         if (p2 == 0) {
             ::close(fd);
-            run_post_specialize_bind_worker(child_pid, target_uid, zygote_ns, self_ns, req_mfr, prepared_pairs);
+            run_post_specialize_bind_worker(child_pid, target_uid, zygote_ns, self_ns,
+                                            req_mfr, orig_path, dst_path);
             ::_exit(0);
         }
         ::_exit(0);
@@ -542,35 +499,38 @@ void companion_handler(int fd) {
     }
 }
 
-bool verify_fd_has_patched_values(int fd, const VmaTarget& vma, const std::string& expected_mfr) {
-    if (vma.entries.empty()) return false;
-    for (const auto& e : vma.entries) {
-        char buf[proppatch::kPropValueMax] = {};
-        ssize_t r = ::pread(fd, buf, sizeof(buf) - 1, static_cast<off_t>(e.offset + 4));
-        if (r <= 0) return false;
-        buf[sizeof(buf) - 1] = '\0';
-        if (expected_mfr != buf) return false;
-    }
-    return true;
+bool verify_fd_has_patched_value(int fd, uint32_t offset, const std::string& expected_mfr) {
+    char buf[proppatch::kPropValueMax] = {};
+    ssize_t r = ::pread(fd, buf, sizeof(buf) - 1, static_cast<off_t>(offset + 4));
+    if (r <= 0) return false;
+    buf[sizeof(buf) - 1] = '\0';
+    return expected_mfr == buf;
 }
 
-bool apply_mmap_only_fallback(const VmaTarget& vma, const std::string& target_mfr) {
-    std::vector<uint8_t> buf(vma.size);
-    std::memcpy(buf.data(), reinterpret_cast<const void*>(vma.start), vma.size);
-    int patched = 0;
-    for (const auto& e : vma.entries) {
-        if (proppatch::patch_prop_in_buffer(buf.data(), buf.size(), e.offset, e.prop_name, target_mfr)) {
-            patched++;
-        }
-    }
-    if (patched == 0) return false;
+// Thread-safe CoW file-backed fallback on a VERIFIED live VMA:
+// Uses MAP_PRIVATE | MAP_FIXED over the original prop file so no bytes are ever zeroed,
+// patches only the single property in-place, then restores PROT_READ.
+bool apply_cow_mmap_fallback(uintptr_t live_start, size_t live_size,
+                             size_t live_offset, const std::string& orig_path,
+                             const std::string& target_mfr) {
+    int fd = ::open(orig_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
 
-    void* mapped = ::mmap(reinterpret_cast<void*>(vma.start), vma.size,
-                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) != live_size) {
+        ::close(fd);
+        return false;
+    }
+
+    void* mapped = ::mmap(reinterpret_cast<void*>(live_start), live_size,
+                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    ::close(fd);
     if (mapped == MAP_FAILED) return false;
-    std::memcpy(mapped, buf.data(), vma.size);
-    ::mprotect(mapped, vma.size, PROT_READ);
-    return true;
+
+    bool ok = proppatch::patch_prop_in_buffer(static_cast<uint8_t*>(mapped), live_size,
+                                              live_offset, kTargetProp, target_mfr);
+    ::mprotect(mapped, live_size, PROT_READ);
+    return ok;
 }
 
 class DuckRkpSpoofModule : public zygisk::ModuleBase {
@@ -635,53 +595,28 @@ public:
         patch_mode_ = patch_mode;
         target_mfr_ = target_mfr;
 
-        static const char* kTargetProps[] = {
-            "ro.product.manufacturer",
-            "ro.product.manufacturer_for_attestation"
-        };
-
-        std::map<uintptr_t, VmaTarget> vma_map;
-        for (const char* prop_name : kTargetProps) {
-            const prop_info* pi = __system_property_find(prop_name);
-            if (!pi) continue;
+        // Only inspect ro.product.manufacturer (u:object_r:build_prop:s0, app-readable).
+        // Do NOT cache vma.start across SpecializeCommon; only record path + file offset.
+        const prop_info* pi = __system_property_find(kTargetProp);
+        if (pi) {
             uintptr_t pi_addr = reinterpret_cast<uintptr_t>(pi);
             uintptr_t v_start = 0;
             size_t v_size = 0;
             std::string v_path;
-            if (!find_vma_for_ptr(pi_addr, v_start, v_size, v_path)) continue;
-            if (v_path.compare(0, 20, "/dev/__properties__/") != 0) continue;
-
-            auto& vt = vma_map[v_start];
-            if (vt.start == 0) {
-                vt.start = v_start;
-                vt.size = v_size;
-                vt.path = v_path;
+            if (find_vma_for_ptr(pi_addr, v_start, v_size, v_path) &&
+                v_path.compare(0, 20, "/dev/__properties__/") == 0) {
+                prop_path_ = v_path;
+                prop_offset_ = static_cast<uint32_t>(pi_addr - v_start);
             }
-            PatchEntry pe;
-            pe.offset = static_cast<uint32_t>(pi_addr - v_start);
-            pe.prop_name = prop_name;
-            vt.entries.push_back(std::move(pe));
         }
 
-        vma_targets_.clear();
-        for (auto& kv : vma_map) {
-            vma_targets_.push_back(std::move(kv.second));
-        }
-
-        if (patch_mode_ == kPatchModeBindAndMmap && !vma_targets_.empty()) {
+        if (patch_mode_ == kPatchModeBindAndMmap && !prop_path_.empty()) {
             bool ok = send_u8(cfd, kCmdSchedulePostBind) &&
                       send_u32(cfd, static_cast<uint32_t>(::getpid())) &&
                       send_u32(cfd, static_cast<uint32_t>(args->uid)) &&
                       send_str(cfd, target_mfr_) &&
-                      send_u32(cfd, static_cast<uint32_t>(vma_targets_.size()));
-            for (const auto& vt : vma_targets_) {
-                if (!ok) break;
-                ok = send_str(cfd, vt.path) && send_u32(cfd, static_cast<uint32_t>(vt.entries.size()));
-                for (const auto& e : vt.entries) {
-                    if (!ok) break;
-                    ok = send_u32(cfd, e.offset) && send_str(cfd, e.prop_name);
-                }
-            }
+                      send_str(cfd, prop_path_) &&
+                      send_u32(cfd, prop_offset_);
             uint8_t sched_ok = 0;
             if (ok && recv_u8(cfd, sched_ok) && sched_ok == 1) {
                 post_bind_scheduled_ = true;
@@ -695,32 +630,56 @@ public:
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
         if (matched_ && !target_mfr_.empty()) {
-            // Wait briefly for the post-specialize root worker to finish bind-mounting
-            // into our final mount namespace, then MAP_FIXED the bind-mounted FD over Bionic's VMA.
-            for (const auto& vma : vma_targets_) {
-                bool done = false;
-                if (patch_mode_ == kPatchModeBindAndMmap && post_bind_scheduled_) {
-                    for (int attempt = 0; attempt < 200; ++attempt) {
-                        int pfd = ::open(vma.path.c_str(), O_RDONLY | O_CLOEXEC);
-                        if (pfd >= 0) {
-                            if (verify_fd_has_patched_values(pfd, vma, target_mfr_)) {
-                                void* m = ::mmap(reinterpret_cast<void*>(vma.start), vma.size,
-                                                 PROT_READ, MAP_SHARED | MAP_FIXED, pfd, 0);
-                                ::close(pfd);
-                                if (m != MAP_FAILED) {
-                                    done = true;
-                                }
-                                break;
-                            }
-                            ::close(pfd);
+            int bind_fd = -1;
+            if (patch_mode_ == kPatchModeBindAndMmap && post_bind_scheduled_ && !prop_path_.empty()) {
+                for (int attempt = 0; attempt < 250; ++attempt) {
+                    int pfd = ::open(prop_path_.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (pfd >= 0) {
+                        if (verify_fd_has_patched_value(pfd, prop_offset_, target_mfr_)) {
+                            bind_fd = pfd;
+                            break;
                         }
-                        ::usleep(2000);
+                        ::close(pfd);
+                    }
+                    ::usleep(2000);
+                }
+            }
+
+            // Re-discover LIVE prop_info & VMA in the specialized process (never trust pre-specialize VMA addresses).
+            const prop_info* live_pi = __system_property_find(kTargetProp);
+            if (live_pi) {
+                std::string cur_val = read_live_prop_value(live_pi);
+                if (cur_val == target_mfr_) {
+                    LOGI("Live %s already aligned to %s (bind_fd=%d)", kTargetProp, target_mfr_.c_str(), bind_fd);
+                } else {
+                    uintptr_t live_start = 0;
+                    size_t live_size = 0;
+                    std::string live_path;
+                    uintptr_t live_addr = reinterpret_cast<uintptr_t>(live_pi);
+                    if (find_vma_for_ptr(live_addr, live_start, live_size, live_path) &&
+                        live_path.compare(0, 20, "/dev/__properties__/") == 0) {
+                        size_t live_off = static_cast<size_t>(live_addr - live_start);
+                        bool mapped_ok = false;
+                        if (bind_fd >= 0) {
+                            void* m = ::mmap(reinterpret_cast<void*>(live_start), live_size,
+                                             PROT_READ, MAP_SHARED | MAP_FIXED, bind_fd, 0);
+                            if (m != MAP_FAILED) {
+                                mapped_ok = true;
+                                LOGI("Swapped live VMA to bind-mounted %s -> %s", live_path.c_str(), target_mfr_.c_str());
+                            }
+                        }
+                        if (!mapped_ok) {
+                            bool fb_ok = apply_cow_mmap_fallback(live_start, live_size, live_off, live_path, target_mfr_);
+                            LOGW("CoW fallback for %s -> %s (ok=%d)", live_path.c_str(), target_mfr_.c_str(), fb_ok ? 1 : 0);
+                        }
+                    } else {
+                        LOGW("Could not locate live VMA for %s, skipping mmap safely", kTargetProp);
                     }
                 }
-                if (!done) {
-                    LOGW("Falling back to mmap_only for %s", vma.path.c_str());
-                    apply_mmap_only_fallback(vma, target_mfr_);
-                }
+            }
+
+            if (bind_fd >= 0) {
+                ::close(bind_fd);
             }
 
             if (env_) {
@@ -750,7 +709,6 @@ public:
                     env_->DeleteLocalRef(build_cls);
                 }
             }
-            LOGI("Post-specialize RKP alignment complete: %s", target_mfr_.c_str());
         }
         api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
@@ -770,7 +728,8 @@ private:
     bool post_bind_scheduled_ = false;
     uint8_t patch_mode_ = kPatchModeBindAndMmap;
     std::string target_mfr_;
-    std::vector<VmaTarget> vma_targets_;
+    std::string prop_path_;
+    uint32_t prop_offset_ = 0;
 };
 
 } // namespace
