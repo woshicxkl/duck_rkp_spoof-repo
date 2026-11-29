@@ -3,9 +3,9 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-<title>Duck RKP 单应用伪装</title>
+<title>Duck RKP & StrongBox 二合一</title>
 <style>
-  :root{--bg:#0f1115;--card:#181c23;--bd:#262c36;--fg:#e6edf3;--mut:#8b949e;--ac:#3b82f6;--ok:#22c55e;--in:#0d1015}
+  :root{--bg:#0f1115;--card:#181c23;--bd:#262c36;--fg:#e6edf3;--mut:#8b949e;--ac:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--in:#0d1015}
   *{box-sizing:border-box}
   body{margin:0;padding:16px 14px 36px;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
   .wrap{max-width:540px;margin:0 auto}
@@ -25,17 +25,21 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Duck RKP 单应用伪装</h1>
-  <div class="sub">Zygisk 仅对目标 App 生效 · 系统全局保持原厂 Xiaomi</div>
+  <h1>Duck RKP & StrongBox 二合一</h1>
+  <div class="sub">v2.0 · 隐藏 StrongBox + Post-Specialize 单应用 RKP 对齐（系统维持原厂 Xiaomi）</div>
 
   <div class="card">
     <div class="kv"><span class="k">系统全局 Manufacturer</span><span class="v" id="sysMfr">-</span></div>
+    <div class="kv"><span class="k">StrongBox HAL 服务</span><span class="v" id="sbSvc">-</span></div>
+    <div class="kv"><span class="k">StrongBox Feature / SM</span><span class="v" id="sbMeta">-</span></div>
     <div class="kv"><span class="k">目标密钥文件状态</span><span class="v" id="kbStat">-</span></div>
   </div>
 
   <div class="card">
-    <label>模块总开关</label>
+    <label>单应用 RKP 伪装总开关</label>
     <select id="enabled"><option value="1">启用</option><option value="0">停用</option></select>
+    <label>开机自动停用 vendor.keymint-strongbox</label>
+    <select id="stopSb"><option value="1">启用（推荐）</option><option value="0">停用</option></select>
     <label>厂商来源</label>
     <select id="mfrMode"><option value="auto">自动解析 RKP 密钥 map[3]（推荐）</option><option value="manual">手动指定厂商</option></select>
     <label>手动厂商名（仅手动模式生效）</label>
@@ -44,7 +48,7 @@
     <input id="kbPath" value="/data/misc/keystore/omk/keybox.xml" />
     <label>属性注入模式</label>
     <select id="patchMode">
-      <option value="bind_and_mmap">Bind + MMAP（四源完全对齐，推荐）</option>
+      <option value="bind_and_mmap">Post-Specialize Bind + MMAP（对齐 prop area 与 libc，推荐）</option>
       <option value="mmap_only">仅 MMAP（零挂载，用于排查 Mount 检测）</option>
     </select>
     <label>生效包名（逗号分隔）</label>
@@ -52,6 +56,9 @@
     <div class="row">
       <button onclick="saveCfg()">保存配置</button>
       <button class="sec" onclick="forceStop()">强停目标 App</button>
+    </div>
+    <div style="margin-top:10px">
+      <button class="sec" onclick="stopStrongBoxNow()">立即停用 StrongBox 服务</button>
     </div>
   </div>
 
@@ -82,8 +89,17 @@ async function refreshAll() {
     const d = {};
     r.out.split(/\r?\n/).forEach(l => { const i = l.indexOf("="); if(i>0) d[l.slice(0,i)] = l.slice(i+1); });
     document.getElementById("sysMfr").textContent = d.SYS_MFR || "-";
+    const sbSvcEl = document.getElementById("sbSvc");
+    sbSvcEl.textContent = d.SB_SVC || "unknown";
+    sbSvcEl.style.color = d.SB_SVC === "stopped" ? "var(--ok)" : "var(--warn)";
+    const sbMetaEl = document.getElementById("sbMeta");
+    const fTxt = d.SB_FEAT === "hidden" ? "已隐藏" : "可见";
+    const sTxt = d.SB_SM === "hidden" ? "已清空" : "存在";
+    sbMetaEl.textContent = "Feature: " + fTxt + " / SM: " + sTxt;
+    sbMetaEl.style.color = (d.SB_FEAT === "hidden" && d.SB_SM === "hidden") ? "var(--ok)" : "var(--warn)";
     document.getElementById("kbStat").textContent = d.KB_EXISTS === "1" ? "存在" : "未找到";
     document.getElementById("enabled").value = d.ENABLED === "0" ? "0" : "1";
+    document.getElementById("stopSb").value = d.STOP_STRONGBOX === "0" ? "0" : "1";
     document.getElementById("mfrMode").value = d.MFR_MODE === "manual" ? "manual" : "auto";
     document.getElementById("manualMfr").value = d.MANUAL_MFR || "";
     document.getElementById("kbPath").value = d.KEYBOX_PATH || "/data/misc/keystore/omk/keybox.xml";
@@ -96,10 +112,15 @@ async function refreshAll() {
 async function saveCfg() {
   const cmd = "sh " + q(LIB) + " save " + [
     enabled.value, mfrMode.value, manualMfr.value.trim(),
-    kbPath.value.trim(), patchMode.value, targets.value.trim()
+    kbPath.value.trim(), patchMode.value, targets.value.trim(), stopSb.value
   ].map(q).join(" ");
   const r = await sh(cmd);
   toast(r.out.includes("OK") ? "已保存，强停 Duck 重开即可生效" : ("失败: " + r.err));
+  refreshAll();
+}
+async function stopStrongBoxNow() {
+  const r = await sh("sh " + q(LIB) + " stop_sb");
+  toast("StrongBox 状态: " + r.out.trim().replace(/^OK:/, ""));
   refreshAll();
 }
 async function forceStop() { await sh("sh " + q(LIB) + " force_stop"); toast("已强行停止目标 App"); }
