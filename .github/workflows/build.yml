@@ -1,0 +1,60 @@
+name: Build duck_rkp_spoof (arm64-v8a)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Android NDK
+        id: ndk
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            echo "Android NDK not found!"
+            exit 1
+          fi
+          echo "Using NDK: $NDK_DIR"
+          echo "path=$NDK_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch official Zygisk API v4 header
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/topjohnwu/zygisk-module-sample/master/module/jni/zygisk.hpp" -o jni/zygisk.hpp
+          grep -q "ZYGISK_API_VERSION" jni/zygisk.hpp
+
+      - name: Compile arm64-v8a Zygisk module
+        run: |
+          TOOLCHAIN="${{ steps.ndk.outputs.path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p out/zygisk
+          "$TOOLCHAIN/aarch64-linux-android30-clang++" \
+            -std=c++20 -O2 -fPIC -shared \
+            -fno-exceptions -fno-rtti \
+            -fvisibility=hidden -fvisibility-inlines-hidden \
+            -Wall -Wextra \
+            -static-libstdc++ \
+            -Wl,--exclude-libs,ALL -Wl,--gc-sections \
+            -I jni jni/main.cpp \
+            -llog -o out/zygisk/arm64-v8a.so
+          "$TOOLCHAIN/llvm-strip" --strip-all out/zygisk/arm64-v8a.so
+          file out/zygisk/arm64-v8a.so
+
+      - name: Package flashable ZIP
+        run: |
+          cp -r module/* out/
+          chmod 755 out/customize.sh out/uninstall.sh out/action_lib.sh
+          chmod 644 out/module.prop out/webroot/index.html out/zygisk/arm64-v8a.so
+          (cd out && zip -r9 ../duck_rkp_spoof-v1.0-arm64.zip .)
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: duck_rkp_spoof-v1.0-arm64
+          path: duck_rkp_spoof-v1.0-arm64.zip
