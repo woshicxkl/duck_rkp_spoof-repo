@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>Duck RKP 单应用伪装</title>
+<style>
+  :root{--bg:#0f1115;--card:#181c23;--bd:#262c36;--fg:#e6edf3;--mut:#8b949e;--ac:#3b82f6;--ok:#22c55e;--in:#0d1015}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 14px 36px;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  .wrap{max-width:540px;margin:0 auto}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:14px;margin-bottom:12px}
+  h1{margin:0 0 4px;font-size:18px}
+  .sub{color:var(--mut);font-size:12px;margin-bottom:12px}
+  .kv{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.05);gap:8px}
+  .kv:last-child{border:none}
+  .k{color:var(--mut)}.v{font-family:monospace;font-weight:600;text-align:right;word-break:break-all}
+  label{display:block;color:var(--mut);font-size:13px;margin:10px 0 5px}
+  select,input{width:100%;padding:10px;border-radius:10px;border:1px solid var(--bd);background:var(--in);color:var(--fg);font-size:14px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+  button{width:100%;padding:11px;border:none;border-radius:10px;font-weight:600;font-size:14px;color:#fff;background:var(--ac);cursor:pointer}
+  .sec{background:#242a35;border:1px solid var(--bd);color:var(--fg)}
+  pre{margin:0;padding:10px;background:var(--in);border:1px solid var(--bd);border-radius:10px;font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Duck RKP 单应用伪装</h1>
+  <div class="sub">Zygisk 仅对目标 App 生效 · 系统全局保持原厂 Xiaomi</div>
+
+  <div class="card">
+    <div class="kv"><span class="k">系统全局 Manufacturer</span><span class="v" id="sysMfr">-</span></div>
+    <div class="kv"><span class="k">目标密钥文件状态</span><span class="v" id="kbStat">-</span></div>
+  </div>
+
+  <div class="card">
+    <label>模块总开关</label>
+    <select id="enabled"><option value="1">启用</option><option value="0">停用</option></select>
+    <label>厂商来源</label>
+    <select id="mfrMode"><option value="auto">自动解析 RKP 密钥 map[3]（推荐）</option><option value="manual">手动指定厂商</option></select>
+    <label>手动厂商名（仅手动模式生效）</label>
+    <input id="manualMfr" placeholder="OnePlus" />
+    <label>优先密钥路径</label>
+    <input id="kbPath" value="/data/misc/keystore/omk/keybox.xml" />
+    <label>属性注入模式</label>
+    <select id="patchMode">
+      <option value="bind_and_mmap">Bind + MMAP（四源完全对齐，推荐）</option>
+      <option value="mmap_only">仅 MMAP（零挂载，用于排查 Mount 检测）</option>
+    </select>
+    <label>生效包名（逗号分隔）</label>
+    <input id="targets" value="com.eltavine.duckdetector" />
+    <div class="row">
+      <button onclick="saveCfg()">保存配置</button>
+      <button class="sec" onclick="forceStop()">强停目标 App</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin:0 0 8px">
+      <button class="sec" onclick="refreshAll()">刷新状态与日志</button>
+      <button class="sec" onclick="clearLog()">清空日志</button>
+    </div>
+    <pre id="logBox">读取中...</pre>
+  </div>
+</div>
+<script>
+const LIB = "/data/adb/modules/duck_rkp_spoof/action_lib.sh";
+let n = 0;
+const q = s => "'" + String(s || "").replace(/'/g, "'\\''") + "'";
+function sh(cmd) {
+  return new Promise((res, rej) => {
+    if (!window.ksu || !window.ksu.exec) return rej("请在 Root 管理器 WebUI 打开");
+    const cb = "c_" + Date.now() + "_" + (++n);
+    window[cb] = (e, out, err) => { delete window[cb]; res({e, out: out || "", err: err || ""}); };
+    window.ksu.exec(cmd, "{}", cb);
+  });
+}
+function toast(m){ if(window.ksu && window.ksu.toast) window.ksu.toast(m); }
+async function refreshAll() {
+  try {
+    const r = await sh("sh " + q(LIB) + " status");
+    const d = {};
+    r.out.split(/\r?\n/).forEach(l => { const i = l.indexOf("="); if(i>0) d[l.slice(0,i)] = l.slice(i+1); });
+    document.getElementById("sysMfr").textContent = d.SYS_MFR || "-";
+    document.getElementById("kbStat").textContent = d.KB_EXISTS === "1" ? "存在" : "未找到";
+    document.getElementById("enabled").value = d.ENABLED === "0" ? "0" : "1";
+    document.getElementById("mfrMode").value = d.MFR_MODE === "manual" ? "manual" : "auto";
+    document.getElementById("manualMfr").value = d.MANUAL_MFR || "";
+    document.getElementById("kbPath").value = d.KEYBOX_PATH || "/data/misc/keystore/omk/keybox.xml";
+    document.getElementById("patchMode").value = d.PATCH_MODE === "mmap_only" ? "mmap_only" : "bind_and_mmap";
+    document.getElementById("targets").value = d.TARGETS || "com.eltavine.duckdetector";
+    const lg = await sh("sh " + q(LIB) + " log");
+    document.getElementById("logBox").textContent = lg.out.trim() || "(暂无日志)";
+  } catch (e) { document.getElementById("logBox").textContent = String(e); }
+}
+async function saveCfg() {
+  const cmd = "sh " + q(LIB) + " save " + [
+    enabled.value, mfrMode.value, manualMfr.value.trim(),
+    kbPath.value.trim(), patchMode.value, targets.value.trim()
+  ].map(q).join(" ");
+  const r = await sh(cmd);
+  toast(r.out.includes("OK") ? "已保存，强停 Duck 重开即可生效" : ("失败: " + r.err));
+  refreshAll();
+}
+async function forceStop() { await sh("sh " + q(LIB) + " force_stop"); toast("已强行停止目标 App"); }
+async function clearLog() { await sh("sh " + q(LIB) + " clear_log"); refreshAll(); }
+window.addEventListener("DOMContentLoaded", refreshAll);
+</script>
+</body>
+</html>

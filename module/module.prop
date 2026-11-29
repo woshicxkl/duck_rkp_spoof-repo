@@ -1,0 +1,6 @@
+id=duck_rkp_spoof
+name=Duck RKP Manufacturer Spoof (Zygisk)
+version=1.0
+versionCode=1
+author=local
+description=Per-app Zygisk manufacturer alignment with RKP keybox (keeps system stock Xiaomi)
