@@ -26,17 +26,18 @@
 <body>
 <div class="wrap">
   <h1>Duck RKP & StrongBox 二合一</h1>
-  <div class="sub">v2.1 · 隐藏 StrongBox + Live-VMA Post-Specialize 单应用对齐（系统维持原厂 Xiaomi）</div>
+  <div class="sub">v2.2 · StrongBox 四路全隐（VINTF/PM/SM/HAL）+ 单应用 RKP 智能对齐</div>
 
   <div class="card">
     <div class="kv"><span class="k">系统全局 Manufacturer</span><span class="v" id="sysMfr">-</span></div>
     <div class="kv"><span class="k">StrongBox HAL 服务</span><span class="v" id="sbSvc">-</span></div>
     <div class="kv"><span class="k">StrongBox Feature / SM</span><span class="v" id="sbMeta">-</span></div>
+    <div class="kv"><span class="k">StrongBox VINTF 清单</span><span class="v" id="sbVintf">-</span></div>
     <div class="kv"><span class="k">目标密钥文件状态</span><span class="v" id="kbStat">-</span></div>
   </div>
 
   <div class="card">
-    <label>单应用 RKP 伪装总开关</label>
+    <label>单应用 RKP 伪装总开关（与原厂一致时自动跳过）</label>
     <select id="enabled"><option value="1">启用</option><option value="0">停用</option></select>
     <label>开机自动停用 vendor.keymint-strongbox</label>
     <select id="stopSb"><option value="1">启用（推荐）</option><option value="0">停用</option></select>
@@ -97,6 +98,10 @@ async function refreshAll() {
     const sTxt = d.SB_SM === "hidden" ? "已清空" : "存在";
     sbMetaEl.textContent = "Feature: " + fTxt + " / SM: " + sTxt;
     sbMetaEl.style.color = (d.SB_FEAT === "hidden" && d.SB_SM === "hidden") ? "var(--ok)" : "var(--warn)";
+    const sbVintfEl = document.getElementById("sbVintf");
+    const vHidden = d.SB_VINTF === "hidden";
+    sbVintfEl.textContent = vHidden ? ("已隐藏（已裁剪 " + (d.VINTF_CNT || "0") + " 个清单）") : "仍存在 StrongBox 声明";
+    sbVintfEl.style.color = vHidden ? "var(--ok)" : "var(--warn)";
     document.getElementById("kbStat").textContent = d.KB_EXISTS === "1" ? "存在" : "未找到";
     document.getElementById("enabled").value = d.ENABLED === "0" ? "0" : "1";
     document.getElementById("stopSb").value = d.STOP_STRONGBOX === "0" ? "0" : "1";

@@ -192,13 +192,20 @@ std::string resolve_target_manufacturer(const ModuleConfig& cfg, std::string& re
         return cfg.manual_mfr;
     }
 
-    std::vector<std::string> candidates;
-    if (!cfg.keybox_path.empty()) candidates.push_back(cfg.keybox_path);
-    candidates.push_back("/data/misc/keystore/omk/keybox.xml");
-    candidates.push_back("/data/adb/teesim/keybox.xml");
-    candidates.push_back("/data/adb/tricky_store/keybox.xml");
+    // If the configured keybox exists, strictly parse ONLY that file so switching to a
+    // non-RKP keybox will never accidentally fall back to a stale keybox in another path.
+    if (!cfg.keybox_path.empty() && ::access(cfg.keybox_path.c_str(), R_OK) == 0) {
+        resolved_src = cfg.keybox_path;
+        return rkp::extract_manufacturer_from_keybox_xml(cfg.keybox_path);
+    }
 
-    for (const auto& p : candidates) {
+    std::vector<std::string> fallbacks = {
+        "/data/misc/keystore/omk/keybox.xml",
+        "/data/adb/teesim/keybox.xml",
+        "/data/adb/tricky_store/keybox.xml"
+    };
+    for (const auto& p : fallbacks) {
+        if (::access(p.c_str(), R_OK) != 0) continue;
         std::string m = rkp::extract_manufacturer_from_keybox_xml(p);
         if (!m.empty()) {
             resolved_src = p;
@@ -294,6 +301,11 @@ std::string read_live_prop_value(const prop_info* pi) {
         },
         &out);
     return out;
+}
+
+std::string get_stock_manufacturer() {
+    const prop_info* pi = __system_property_find(kTargetProp);
+    return read_live_prop_value(pi);
 }
 
 bool prepare_patched_prop_file(const std::string& orig_path,
@@ -450,7 +462,14 @@ void companion_handler(int fd) {
     std::string src;
     std::string mfr = resolve_target_manufacturer(cfg, src);
     if (mfr.empty() || mfr.size() >= proppatch::kPropValueMax) {
-        append_runtime_log("SKIP " + nice_name + ": no valid manufacturer resolved (mode=" + cfg.mfr_mode + ")");
+        append_runtime_log("SKIP " + nice_name + ": no RKP manufacturer resolved (mode=" + cfg.mfr_mode + " src=" + src + ")");
+        send_u8(fd, 0);
+        return;
+    }
+
+    std::string stock_mfr = get_stock_manufacturer();
+    if (!stock_mfr.empty() && mfr == stock_mfr) {
+        append_runtime_log("SKIP " + nice_name + ": RKP mfr (" + mfr + ") already matches stock, zero-touch");
         send_u8(fd, 0);
         return;
     }
@@ -507,9 +526,6 @@ bool verify_fd_has_patched_value(int fd, uint32_t offset, const std::string& exp
     return expected_mfr == buf;
 }
 
-// Thread-safe CoW file-backed fallback on a VERIFIED live VMA:
-// Uses MAP_PRIVATE | MAP_FIXED over the original prop file so no bytes are ever zeroed,
-// patches only the single property in-place, then restores PROT_READ.
 bool apply_cow_mmap_fallback(uintptr_t live_start, size_t live_size,
                              size_t live_offset, const std::string& orig_path,
                              const std::string& target_mfr) {
@@ -595,8 +611,6 @@ public:
         patch_mode_ = patch_mode;
         target_mfr_ = target_mfr;
 
-        // Only inspect ro.product.manufacturer (u:object_r:build_prop:s0, app-readable).
-        // Do NOT cache vma.start across SpecializeCommon; only record path + file offset.
         const prop_info* pi = __system_property_find(kTargetProp);
         if (pi) {
             uintptr_t pi_addr = reinterpret_cast<uintptr_t>(pi);
@@ -645,7 +659,6 @@ public:
                 }
             }
 
-            // Re-discover LIVE prop_info & VMA in the specialized process (never trust pre-specialize VMA addresses).
             const prop_info* live_pi = __system_property_find(kTargetProp);
             if (live_pi) {
                 std::string cur_val = read_live_prop_value(live_pi);
